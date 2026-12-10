@@ -1,0 +1,210 @@
+#!/bin/bash
+# The command people type. Arming, reverting and the state file live in wakeupjeff-ctl.sh.
+NAME=wakeupjeff
+set -u
+
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+# shellcheck source=../lib.sh
+. "$(dirname "$self")/../lib.sh" || exit 1
+CTL="${WAKEUPJEFF_CTL:-$ROOT/wakeupjeff-ctl.sh}"
+
+usage() {
+  cat <<EOF
+usage: $NAME [-y] [MINUTES] | on | off | status | setup | uninstall
+
+  MINUTES        stay awake with the lid closed for this long (default 30)
+  on             stay awake until you turn it off
+  off            go back to normal sleep
+  status         see what's going on
+  setup          finish installing
+  uninstall      go back to normal sleep and remove everything setup added
+  -y             skip the question for anything over 240 minutes
+EOF
+}
+err() { printf '%s\n' "$*" >&2; }
+
+ctl() {
+  local action="$1"
+  shift
+  /bin/bash "$CTL" "$action" "$LOG" "$STATE" "$@"
+}
+
+# After an update, replaces the copies setup made and restarts the icon if it changed.
+refresh() {
+  [ -e "$WATCHER_CTL" ] || return 0
+  /usr/bin/cmp -s "$ROOT/wakeupjeff-ctl.sh" "$WATCHER_CTL" || put "$ROOT/wakeupjeff-ctl.sh" "$WATCHER_CTL"
+  if [ ! -x "$PREBUILT" ] || /usr/bin/cmp -s "$PREBUILT" "$BIN"; then return 0; fi
+  put "$PREBUILT" "$BIN" && "$LAUNCHCTL" kickstart -k "gui/$(id -u)/$(ctl_value INDICATOR_LABEL)" >/dev/null 2>&1
+}
+
+start_indicator() {
+  local bin="${WAKEUPJEFF_INDICATOR_BIN:-$BIN}"
+  "$LAUNCHCTL" kickstart "gui/$(id -u)/$(ctl_value INDICATOR_LABEL)" >/dev/null 2>&1 && return 0
+  if [ -x "$bin" ]; then WAKEUPJEFF_CTL="$WATCHER_CTL" nohup "$bin" </dev/null >/dev/null 2>&1 & fi
+}
+
+# arm MINUTES <ctl action and args>; MINUTES is empty for an indefinite arm.
+arm() {
+  local mins="$1" out hm
+  shift
+  out="$(ctl "$@")" || return 1
+  case "$out" in
+    '' | *[!0-9]*) err "$NAME: something went wrong. Check: $NAME status"; return 1 ;;
+  esac
+  hm="$(/bin/date -r "$out" '+%H:%M %a')"
+  if [ -z "$mins" ]; then
+    echo "Jeff is awake indefinitely, even with the lid closed. On battery he can sleep again at $(ctl_value LOW_BATTERY_PCT)%. To stop: $NAME off"
+  else
+    echo "Jeff is awake until $hm ($mins min), even with the lid closed. To stop early: $NAME off"
+  fi
+  start_indicator
+}
+
+off() {
+  local rc=0
+  ctl off || rc=$?
+  if [ "$rc" -eq 4 ]; then
+    rc=0
+    (export WAKEUPJEFF_SUDO=prompt; ctl off) || rc=$?
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  if [ "$(read_sd)" != 0 ]; then
+    err "$NAME: normal sleep isn't back. Check: $NAME status"
+    return 1
+  fi
+  echo "Normal sleep is back, so Jeff can nap."
+}
+
+status() {
+  local out rc=0 sd ready=1
+  sd="$(read_sd)"
+  out="$(ctl state)" || rc=$?
+  ctl check-watcher >/dev/null 2>&1 && ctl check-rule >/dev/null 2>&1 || ready=0
+  case "$sd:$rc:$out" in
+    0:*) echo "Normal sleep, so Jeff can nap." ;;
+    1:0:*) awake "$out" "$ready" ;;
+    1:2:*)
+      if ctl owned; then
+        echo "Jeff is awake with no timer. To stop: $NAME off"
+      else
+        echo "Something else is keeping Jeff awake, even with the lid closed. To stop: $NAME off"
+      fi
+      ;;
+    1:*) echo "Jeff is awake, but the timer file is damaged. To stop: $NAME off" ;;
+    *) echo "Can't read this Mac's sleep setting." ;;
+  esac
+  [ "$ready" -eq 1 ] || echo "Setup isn't finished. Run: $NAME setup"
+  if [ -s "$LOG" ]; then
+    echo "Recent log ($LOG):"
+    tail -n 5 "$LOG"
+  fi
+  return 0
+}
+
+# awake STATE READY: only names an end time when setup is there to keep it.
+awake() {
+  if [ "$2" -eq 0 ]; then
+    echo "Jeff is awake, even with the lid closed. To stop: $NAME off"
+    return
+  fi
+  case "$1" in
+    timed*) echo "Jeff is awake until $(/bin/date -r "${1#timed }" '+%H:%M %a %d %b'), even with the lid closed." ;;
+    *) echo "Jeff is awake indefinitely (since $(/bin/date -r "${1#indefinite }" '+%H:%M %a %d %b')), even with the lid closed." ;;
+  esac
+  echo "On battery he can sleep again at $(ctl_value LOW_BATTERY_PCT)%. To stop now: $NAME off"
+}
+
+not_as_root() {
+  [ "$(id -u)" -ne 0 ] && return 0
+  err "$NAME: run this again without sudo. It asks for your password itself."
+  return 1
+}
+
+setup() {
+  not_as_root || return 1
+  if ! { ctl check-rule && ctl rule-works; }; then
+    /bin/bash "$ROOT/install-sudoers.sh" --check || return 1
+    echo "Your Mac password is needed once, to add that rule."
+    if ! /bin/bash "$ROOT/install-sudoers.sh" >/dev/null; then
+      err "$NAME: nothing was set up. Run $NAME setup in your own terminal, from an admin account."
+      return 1
+    fi
+  fi
+  /bin/bash "$ROOT/indicator/install.sh" || return 1
+  echo "Ready. Try it for a minute: $NAME 1"
+}
+
+uninstall() {
+  not_as_root || return 1
+  /bin/bash "$ROOT/indicator/install.sh" --uninstall || return 1
+  if ctl check-rule; then
+    echo "Your Mac password is needed once, to remove the rule that setup added."
+    if ! /bin/bash "$ROOT/install-sudoers.sh" --uninstall; then
+      err "$NAME: the rule that setup added is still installed. Run $NAME uninstall again in your own terminal."
+      return 1
+    fi
+  fi
+  rmdir "$(dirname "$STATE")" 2>/dev/null
+  echo "Done. If you installed with Homebrew, now run: brew uninstall $NAME"
+  echo "If you added $NAME to ~/.zshrc, remove that line. The logs stay in ~/Library/Logs."
+}
+
+# confirm_long MINUTES SECONDS: returns 0 to go ahead.
+confirm_long() {
+  local arg="$1" secs="$2" end hm when ans=""
+  end=$((${WAKEUPJEFF_NOW:-$(/bin/date +%s)} + secs))
+  hm="$(printf '%dh%02dm' $((secs / 3600)) $((secs % 3600 / 60)))"
+  if [ "$secs" -ge $((6 * 86400)) ]; then
+    when="$(/bin/date -r "$end" '+%a %e %b %H:%M' | tr -s ' ')"
+  else
+    when="$(/bin/date -r "$end" '+%a %H:%M')"
+  fi
+  if [ ! -t 0 ]; then
+    err "$NAME: $arg min = $hm, until $when. Not started: anything over 240 min needs a person to say yes. Once they have, run: $NAME -y $arg"
+    return 2
+  fi
+  err "A closed Mac gets hot. Leave it plugged in and out in the open, never in a bag."
+  printf '%s' "$arg min = $hm, until $when. Really? [y/N] " >&2
+  read -r ans
+  case "$ans" in [yY]*) return 0 ;; esac
+  err "$NAME: not started."
+  return 1
+}
+
+yes=0
+while [ "${1:-}" = -y ]; do
+  yes=1
+  shift
+done
+arg="${1:-30}"
+
+case "$arg" in -h | --help | help) usage; exit 0 ;; esac
+mkdir -p "$(dirname "$STATE")" "$(dirname "$LOG")"
+[ -e "$LOG" ] || : >"$LOG"
+refresh
+
+case "$arg" in
+  status) status; exit ;;
+  setup) setup; exit ;;
+  uninstall) uninstall; exit ;;
+  off) off; exit ;;
+  on) arm "" on; exit ;;
+esac
+
+if ! [[ "$arg" =~ ^([0-9]+|[0-9]*\.[0-9]+)$ ]]; then
+  usage >&2
+  exit 2
+fi
+secs="$(/usr/bin/awk -v n="$arg" 'BEGIN { printf "%d", int(n * 60 + 0.5) }')"
+if [ "$secs" -lt 1 ]; then
+  err "$NAME: that's under a second. Try: $NAME 30"
+  exit 2
+fi
+if [ "$yes" -eq 0 ] && /usr/bin/awk -v n="$arg" 'BEGIN { exit !(n > 240) }'; then
+  confirm_long "$arg" "$secs" || exit
+fi
+arm "$arg" arm "$secs" "$arg"

@@ -1,0 +1,14 @@
+#!/bin/bash
+# launchctl shim. Records calls in $SHIM_DIR/launchctl.calls.
+# nowatcher (switch file): print of a wakeupjeff-watcher label exits 113, like real launchctl.
+# nokick (switch file): kickstart fails, as it does when the indicator job isn't loaded.
+D="${SHIM_DIR:?SHIM_DIR not set}"
+mkdir -p "$D"
+echo "$*" >>"$D/launchctl.calls"
+if [ "${1:-}" = print ]; then
+  case "${2:-}" in
+    *wakeupjeff-watcher) [ -e "$D/nowatcher" ] && exit 113 ;;
+  esac
+fi
+if [ "${1:-}" = kickstart ] && [ -e "$D/nokick" ]; then exit 113; fi
+exit 0

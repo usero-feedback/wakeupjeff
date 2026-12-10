@@ -1,0 +1,33 @@
+#!/bin/bash
+# pmset shim. State dir: $SHIM_DIR. Switch files in it:
+#   sleepdisabled (0|1)  batt (text printed by -g batt)  fight (a write of 0 flips back to 1)  nosd (omit the SleepDisabled line)
+#   refuse (writes fail)  killctl (a write of 1 works, then the calling control script is killed)
+D="${SHIM_DIR:?SHIM_DIR not set}"
+mkdir -p "$D"
+case "$*" in
+  "-a disablesleep 0" | "-a disablesleep 1")
+    echo "$(date +%s) $*" >>"$D/pmset.calls"
+    [ -e "$D/refuse" ] && exit 1
+    echo "$3" >"$D/sleepdisabled"
+    if [ "$3" = 1 ] && [ -e "$D/killctl" ]; then kill -KILL "$PPID"; fi
+    if [ "$3" = 0 ] && [ -e "$D/fight" ]; then echo 1 >"$D/sleepdisabled"; fi
+    exit 0
+    ;;
+  "-g")
+    sd="$(cat "$D/sleepdisabled" 2>/dev/null || echo 0)"
+    printf 'System-wide power settings:\n'
+    [ -e "$D/nosd" ] || printf ' SleepDisabled\t\t%s\n' "$sd"
+    printf ' DestroyFVKeyOnStandby\t0\n'
+    printf 'Currently in use:\n'
+    printf ' sleep                1\n'
+    exit 0
+    ;;
+  "-g batt")
+    cat "$D/batt" 2>/dev/null
+    exit 0
+    ;;
+  *)
+    echo "pmset shim: unsupported arguments: $*" >&2
+    exit 1
+    ;;
+esac

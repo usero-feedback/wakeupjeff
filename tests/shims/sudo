@@ -1,0 +1,50 @@
+#!/bin/bash
+# sudo shim. Records -n calls in $SHIM_DIR/sudo-n.calls and the rest in sudo.calls, with each password asked for in sudo-pw.calls.
+# Like real sudo, a script that calls it several times is asked for the password once.
+# Switch files: norule (-n calls fail), pw_fail (password refused), badstage (the staged rule fails visudo), badrule (so does the full check).
+# Files named in /etc/sudoers.d are swapped for ones beside $WAKEUPJEFF_SUDOERS_FILE. Anything not listed below is refused.
+D="${SHIM_DIR:?SHIM_DIR not set}"
+mkdir -p "$D"
+n=0 l=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) n=1; shift ;;
+    -l) l=1; shift ;;
+    -k | -E | -H | -S) shift ;;
+    *) break ;;
+  esac
+done
+if [ "${1:-}" = /usr/bin/pmset ] || [ "${1:-}" = pmset ]; then
+  echo "sudo shim: refusing to run the real pmset" >&2
+  exit 97
+fi
+if [ "$n" = 1 ]; then
+  echo "$*" >>"$D/sudo-n.calls"
+  if [ -e "$D/norule" ] || [ "$#" -ne 4 ] || [ "$1" != "${WAKEUPJEFF_PMSET:-}" ] || [ "$2" != "-a" ] || [ "$3" != "disablesleep" ] || { [ "$4" != 0 ] && [ "$4" != 1 ]; }; then
+    echo "sudo: a password is required" >&2
+    exit 1
+  fi
+  if [ "$l" = 1 ]; then echo "$*"; exit 0; fi
+  exec "$@"
+fi
+echo "$*" >>"$D/sudo.calls"
+if [ ! -e "$D/ticket.$PPID" ]; then
+  echo "$*" >>"$D/sudo-pw.calls"
+  if [ -e "$D/pw_fail" ]; then exit 1; fi
+  : >"$D/ticket.$PPID"
+fi
+if [ -n "${WAKEUPJEFF_PMSET:-}" ] && [ "${1:-}" = "$WAKEUPJEFF_PMSET" ]; then exec "$@"; fi
+
+rule="${WAKEUPJEFF_SUDOERS_FILE:?WAKEUPJEFF_SUDOERS_FILE not set}"
+args=()
+for a in "$@"; do args+=("${a/#\/etc\/sudoers.d\//${rule%/*}/}"); done
+last="${args[$((${#args[@]} - 1))]}"
+case "$*" in
+  "/usr/sbin/visudo -c") [ ! -e "$D/badrule" ] ;;
+  "/usr/sbin/visudo -cf /etc/sudoers.d/"*) [ ! -e "$D/badstage" ] && "${args[@]}" ;;
+  "/usr/bin/grep "*" /etc/sudoers") true ;;
+  "/usr/bin/tee /etc/sudoers.d/"* | "/bin/chmod 0440 /etc/sudoers.d/"*) "${args[@]}" ;;
+  "/bin/mv -f /etc/sudoers.d/"*" /etc/sudoers.d/"*) "${args[@]}" && rm -f "$D/norule" ;;
+  "/bin/rm -f /etc/sudoers.d/"*) "${args[@]}" && if [ "$last" = "$rule" ]; then : >"$D/norule"; fi ;;
+  *) echo "sudo shim: refusing to run $*" >&2; exit 97 ;;
+esac
