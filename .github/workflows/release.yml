@@ -44,6 +44,7 @@ jobs:
           tap="$(brew --repository usero-feedback/tap)"
           # Style-check the formula people get, then install it from here instead of the release.
           cp out/wakeupjeff.rb "$tap/Formula/"
+          brew trust --formula "$FORMULA"
           brew style "$FORMULA"
           brew fetch --build-from-source "$FORMULA"
           sed -E "s|^    root_url .*|    root_url \"file://$PWD/out\"|" out/wakeupjeff.rb >"$tap/Formula/wakeupjeff.rb"
